@@ -149,6 +149,11 @@ input:focus, select:focus { border-color: var(--accent); box-shadow: 0 0 0 2px #
 .steps-control { width: 115px; }
 .subnet-control { min-width: 180px !important; margin-left: auto; }
 .results-panel { min-height: 240px; overflow: hidden; }
+.intelligence-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 13px; margin-bottom: 13px; }
+.intelligence-card { padding: 17px; }
+.decision-summary, .belief-summary { min-height: 44px; color: #cbd7dc; font-size: 11px; line-height: 1.7; }
+.benchmark-panel { padding: 20px; margin-top: 14px; }
+.benchmark-controls { display: grid; grid-template-columns: 1fr 1fr auto; align-items: end; gap: 10px; margin: 18px 0; }
 .tabs { display: flex; gap: 3px; padding: 0 14px; border-bottom: 1px solid var(--border); }
 .tab { padding: 15px 12px; border: 0; border-bottom: 2px solid transparent; background: none; color: var(--muted); font-size: 12px; font-weight: 600; }
 .tab:hover { color: var(--text); }

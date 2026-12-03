@@ -2,67 +2,175 @@
 from __future__ import annotations
 
 import argparse
+import ipaddress
 import json
 import sys
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import TypedDict
+from typing import Any, TypedDict
 from urllib.parse import urlparse
 
 SRC = Path(__file__).resolve().parents[1] / "src"
 if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
 
-from blindspot.core.config import GeneratorConfig, ObservationConfig  # noqa: E402
-from blindspot.core.models import ActionType, PortState, ReconAction  # noqa: E402
-from blindspot.discovery.discovery_engine import (  # noqa: E402
+from blindspot.core.config import GeneratorConfig, ObservationConfig
+from blindspot.core.models import ActionType, PortState, ReconAction
+from blindspot.discovery.discovery_engine import (
     BudgetExceededError,
     DiscoveryEngine,
     DiscoveryStrategy,
     FixedOrderStrategy,
     RandomDiscoveryStrategy,
 )
-from blindspot.simulator.network_generator import generate_network  # noqa: E402
-from blindspot.simulator.observation_model import InvalidActionError, ObservationModel  # noqa: E402
+from blindspot.experiments.benchmark import run_benchmark
+from blindspot.experiments.storage import SQLiteExperimentStore
+from blindspot.intelligence.action_selector import (
+    CostAwareInformationGainSelector,
+    GreedyInformationGainSelector,
+)
+from blindspot.intelligence.adaptive_controller import AdaptiveController
+from blindspot.intelligence.belief_model import BeliefModel
+from blindspot.intelligence.contextual_bandit import ContextualBandit
+from blindspot.simulator.network_generator import generate_network
+from blindspot.simulator.observation_model import InvalidActionError, ObservationModel
+from blindspot.simulator.service import SERVICE_CATALOG
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 MAX_REQUEST_BYTES = 16_384
-STRATEGIES = ("Fixed order", "Random")
+STRATEGIES = (
+    "Fixed order",
+    "Random",
+    "Greedy information gain",
+    "Cost-aware information gain",
+    "Contextual bandit",
+)
+DATABASE_PATH = Path(__file__).resolve().parents[1] / "results" / "blindspot.sqlite"
 
 
 class DashboardSession(TypedDict):
     engine: DiscoveryEngine
-    strategy: DiscoveryStrategy
+    strategy: DiscoveryStrategy | None
     strategy_name: str
+    controller: AdaptiveController | None
+    experiment_id: str | None
 
 
 _session: DashboardSession | None = None
 _session_lock = threading.Lock()
 
 
-def build_session(config: GeneratorConfig, budget: int, strategy_name: str) -> DashboardSession:
-    """Create a fresh synthetic network and its observation-only discovery engine."""
+def build_session(
+    config: GeneratorConfig,
+    budget: int,
+    strategy_name: str,
+    store: SQLiteExperimentStore | None = None,
+) -> DashboardSession:
     topology = generate_network(config)
-    model = ObservationModel(topology, ObservationConfig(), seed=config.seed)
+    observation_config = ObservationConfig()
+    model = ObservationModel(topology, observation_config, seed=config.seed)
+    engine = DiscoveryEngine(model, budget)
+    controller: AdaptiveController | None = None
+    strategy: DiscoveryStrategy | None = None
+    experiment_id: str | None = None
     if strategy_name == "Fixed order":
-        strategy: DiscoveryStrategy = FixedOrderStrategy()
+        strategy = FixedOrderStrategy()
     elif strategy_name == "Random":
         strategy = RandomDiscoveryStrategy(config.seed)
+    elif strategy_name in (
+        "Greedy information gain",
+        "Cost-aware information gain",
+        "Contextual bandit",
+    ):
+        service_by_port = {
+            port: service
+            for service, (port, _) in SERVICE_CATALOG.items()
+            if port in observation_config.top_ports
+        }
+        addresses = engine.state.unprobed_addresses
+        service_priors = {
+            (ip, port): {service_by_port[port]: 0.5, None: 0.5}
+            for ip in addresses
+            for port in service_by_port
+        }
+        port_priors = {
+            port: {PortState.OPEN: 1 / 3, PortState.CLOSED: 1 / 3, PortState.FILTERED: 1 / 3}
+            for port in observation_config.top_ports
+        }
+        beliefs = BeliefModel(
+            engine.scope,
+            port_priors=port_priors,
+            service_priors=service_priors,
+        )
+        selector_type = (
+            CostAwareInformationGainSelector
+            if strategy_name == "Cost-aware information gain"
+            else GreedyInformationGainSelector
+        )
+        selector = selector_type(
+            ping_miss_rate=observation_config.ping_miss_rate,
+            top_ports=observation_config.top_ports,
+            service_priors={
+                port: {service: 0.5, None: 0.5}
+                for port, service in service_by_port.items()
+            },
+        )
+        if store is not None:
+            experiment_id = store.start_experiment(
+                strategy=strategy_name,
+                seed=config.seed,
+                budget=budget,
+                config={
+                    "num_hosts": config.num_hosts,
+                    "num_subnets": config.num_subnets,
+                    "subnet_prefix": config.subnet_prefix,
+                    "top_ports": list(observation_config.top_ports),
+                    "ping_miss_rate": observation_config.ping_miss_rate,
+                },
+            )
+        controller = AdaptiveController(
+            engine,
+            beliefs,
+            selector,
+            strategy_name=strategy_name,
+            bandit=ContextualBandit(seed=config.seed) if strategy_name == "Contextual bandit" else None,
+            store=store,
+            experiment_id=experiment_id,
+        )
     else:
         raise ValueError(f"unsupported strategy: {strategy_name}")
     return {
-        "engine": DiscoveryEngine(model, budget),
+        "engine": engine,
         "strategy": strategy,
         "strategy_name": strategy_name,
+        "controller": controller,
+        "experiment_id": experiment_id,
     }
 
 
+def step(session: DashboardSession, max_actions: int | None) -> tuple[Any, ...]:
+    controller = session["controller"]
+    if controller is not None:
+        return controller.run(max_actions)
+    strategy = session["strategy"]
+    if strategy is None:
+        raise RuntimeError("session has no strategy")
+    return session["engine"].run(strategy, max_actions=max_actions)
+
+
+def explore(session: DashboardSession, subnet: str) -> None:
+    action = ReconAction(ActionType.SUBNET_EXPLORE, subnet)
+    controller = session["controller"]
+    if controller is not None:
+        controller.execute_action(action)
+    else:
+        session["engine"].execute(action)
+
+
 def session_state(session: DashboardSession | None) -> dict[str, object] | None:
-    """Return JSON-ready agent-visible results without exposing simulator ground truth."""
     if session is None:
         return None
-
     engine = session["engine"]
     state = engine.state
     os_map = dict(state.os_estimates)
@@ -70,23 +178,13 @@ def session_state(session: DashboardSession | None) -> dict[str, object] | None:
     for ip, port, port_state in state.observed_ports:
         if port_state is PortState.OPEN:
             open_ports.setdefault(ip, []).append(port)
-
     hosts = [
-        {
-            "ip": ip,
-            "osEstimate": os_map.get(ip, ""),
-            "openPorts": sorted(open_ports.get(ip, [])),
-        }
+        {"ip": ip, "osEstimate": os_map.get(ip, ""), "openPorts": sorted(open_ports.get(ip, []))}
         for ip in sorted(state.discovered_hosts)
     ]
     services = [
-        {
-            "ip": observation.ip,
-            "port": observation.port,
-            "service": observation.service_name,
-            "version": observation.service_version or "(hidden)",
-            "osHint": observation.os_hint or "",
-        }
+        {"ip": observation.ip, "port": observation.port, "service": observation.service_name,
+         "version": observation.service_version or "(hidden)", "osHint": observation.os_hint or ""}
         for observation in state.services
     ]
     history = [
@@ -103,8 +201,7 @@ def session_state(session: DashboardSession | None) -> dict[str, object] | None:
         }
         for record in engine.history
     ]
-
-    return {
+    result: dict[str, object] = {
         "strategy": session["strategy_name"],
         "scope": list(engine.scope),
         "budgetTotal": engine.budget_total,
@@ -118,6 +215,37 @@ def session_state(session: DashboardSession | None) -> dict[str, object] | None:
         ],
         "history": history,
     }
+    controller = session["controller"]
+    if controller is not None:
+        result["uncertaintyBits"] = controller.beliefs.uncertainty_bits()
+        result["subnetCoverage"] = {
+            cidr: controller.beliefs.subnet_exploration_confidence(cidr)
+            for cidr in engine.scope
+        }
+        checked = controller.beliefs.checked_addresses
+        result["subnetCoverageCounts"] = {
+            cidr: sum(address in checked for address in ipaddress.ip_network(cidr, strict=True).hosts())
+            for cidr in engine.scope
+        }
+        result["beliefs"] = controller.beliefs.snapshot()
+        decision = controller.latest_decision
+        result["latestDecision"] = (
+            {
+                "action": decision.action_record.action.action_type.value,
+                "target": decision.action_record.action.target,
+                "port": decision.action_record.action.port,
+                "expectedInformationGain": decision.candidate.expected_information_gain,
+                "cost": decision.candidate.cost,
+                "score": decision.candidate.score,
+                "actualInformationGain": decision.actual_information_gain,
+                "context": decision.context.to_dict(),
+                "observations": [
+                    observation.to_dict() for observation in decision.action_record.observations
+                ],
+            }
+            if decision else None
+        )
+    return result
 
 
 def _integer(payload: dict[str, object], key: str, default: int) -> int:
@@ -128,8 +256,6 @@ def _integer(payload: dict[str, object], key: str, default: int) -> int:
 
 
 class DashboardHandler(BaseHTTPRequestHandler):
-    """Serve the dashboard assets and a local API for synthetic recon sessions."""
-
     server_version = "BlindSpotDashboard/1.0"
 
     def do_GET(self) -> None:
@@ -140,6 +266,8 @@ class DashboardHandler(BaseHTTPRequestHandler):
             self._serve_asset("styles.css", "text/css; charset=utf-8")
         elif path == "/dashboard.js":
             self._serve_asset("dashboard.js", "text/javascript; charset=utf-8")
+        elif path == "/api/health":
+            self._send_json(200, {"status": "ok", "mode": "simulation", "database": str(DATABASE_PATH)})
         elif path == "/api/state":
             with _session_lock:
                 self._send_json(200, {"session": session_state(_session)})
@@ -160,6 +288,8 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 self._run(payload)
             elif path == "/api/explore":
                 self._explore(payload)
+            elif path == "/api/benchmark":
+                self._benchmark(payload)
             else:
                 self._send_json(404, {"error": "not found"})
         except (ValueError, InvalidActionError, BudgetExceededError) as exc:
@@ -175,27 +305,22 @@ class DashboardHandler(BaseHTTPRequestHandler):
             raise ValueError("strategy must be a string")
         if budget < 1:
             raise ValueError("budget must be at least 1")
-        config = GeneratorConfig(
-            seed=seed,
-            num_hosts=num_hosts,
-            num_subnets=num_subnets,
-        )
+        config = GeneratorConfig(seed=seed, num_hosts=num_hosts, num_subnets=num_subnets)
         global _session
         with _session_lock:
-            _session = build_session(config, budget, strategy)
+            store = SQLiteExperimentStore(DATABASE_PATH) if strategy in STRATEGIES[2:] else None
+            _session = build_session(config, budget, strategy, store=store)
             response = {"session": session_state(_session)}
         self._send_json(200, response)
 
     def _run(self, payload: dict[str, object]) -> None:
         steps = payload.get("steps")
-        if steps is not None and (
-            isinstance(steps, bool) or not isinstance(steps, int) or steps < 0
-        ):
+        if steps is not None and (isinstance(steps, bool) or not isinstance(steps, int) or steps < 0):
             raise ValueError("steps must be a non-negative integer or null")
         with _session_lock:
             if _session is None:
                 raise ValueError("generate a network before running reconnaissance")
-            _session["engine"].run(_session["strategy"], max_actions=steps)
+            step(_session, steps)
             response = {"session": session_state(_session)}
         self._send_json(200, response)
 
@@ -206,9 +331,35 @@ class DashboardHandler(BaseHTTPRequestHandler):
         with _session_lock:
             if _session is None:
                 raise ValueError("generate a network before exploring a subnet")
-            _session["engine"].execute(ReconAction(ActionType.SUBNET_EXPLORE, subnet))
+            explore(_session, subnet)
             response = {"session": session_state(_session)}
         self._send_json(200, response)
+
+    def _benchmark(self, payload: dict[str, object]) -> None:
+        seeds_value = payload.get("seeds", [42, 43, 44])
+        budgets_value = payload.get("budgets", [50, 100])
+        if not isinstance(seeds_value, list) or any(isinstance(seed, bool) or not isinstance(seed, int) for seed in seeds_value):
+            raise ValueError("seeds must be a list of integers")
+        if not isinstance(budgets_value, list) or any(isinstance(budget, bool) or not isinstance(budget, int) for budget in budgets_value):
+            raise ValueError("budgets must be a list of integers")
+        num_hosts = _integer(payload, "hosts", 25)
+        num_subnets = _integer(payload, "subnets", 4)
+        config = GeneratorConfig(
+            seed=seeds_value[0] if seeds_value else 42,
+            num_hosts=num_hosts,
+            num_subnets=num_subnets,
+        )
+        results = run_benchmark(
+            seeds=seeds_value,
+            budgets=budgets_value,
+            generator_configs=(config,),
+            store=SQLiteExperimentStore(DATABASE_PATH),
+        )
+        self._send_json(200, {"results": [
+            {"strategy": result.strategy, "seed": result.seed, "budget": result.budget,
+             "metrics": result.metrics, "config": result.config}
+            for result in results
+        ]})
 
     def _read_json(self) -> dict[str, object]:
         try:
@@ -255,7 +406,6 @@ def main() -> None:
     args = parser.parse_args()
     if not 1 <= args.port <= 65535:
         parser.error("--port must be between 1 and 65535")
-
     server = ThreadingHTTPServer(("127.0.0.1", args.port), DashboardHandler)
     print(f"BlindSpot simulator dashboard: http://127.0.0.1:{args.port}")
     print("Simulation only; this server does not scan real networks.")

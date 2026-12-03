@@ -58,6 +58,8 @@ function renderMetrics(session) {
   $("#actions-metric").textContent = String(session.budgetUsed);
   $("#hosts-metric").textContent = String(session.hosts.length);
   $("#services-metric").textContent = String(session.services.length);
+  $("#uncertainty-card").hidden = !session.beliefs;
+  if (session.beliefs) $("#uncertainty-metric").textContent = Number(session.uncertaintyBits).toFixed(2);
   $("#budget-progress").style.width = `${session.budgetTotal
     ? (session.budgetUsed / session.budgetTotal) * 100
     : 100}%`;
@@ -141,6 +143,31 @@ function renderTopology(session) {
   container.append(svg);
 }
 
+function renderIntelligence(session) {
+  const panel = $("#intelligence-panel");
+  panel.hidden = !session.beliefs;
+  if (!session.beliefs) return;
+  const decision = session.latestDecision;
+  const target = $("#latest-decision");
+  if (!decision) {
+    target.textContent = "No adaptive decision yet.";
+  } else {
+    target.textContent = `${decision.action} · ${decision.target}${decision.port ? `:${decision.port}` : ""} — expected ${Number(decision.expectedInformationGain).toFixed(3)} bits; actual ${Number(decision.actualInformationGain).toFixed(3)} bits; cost ${decision.cost}; score ${Number(decision.score).toFixed(3)}.`;
+  }
+  fillTable("#coverage-table", Object.entries(session.subnetCoverage).map(([subnet, fraction]) => ({
+    subnet,
+    coverage: `${(fraction * 100).toFixed(1)}%`,
+    checked: `${session.subnetCoverageCounts[subnet]} usable addresses`,
+  })), ["subnet", "coverage", "checked"]);
+  const beliefs = session.beliefs.hosts;
+  const entries = Object.entries(beliefs);
+  $("#host-belief").textContent = entries.length
+    ? entries.slice(0, 8).map(([ip, belief]) =>
+        `${ip}: existence ${(belief.existence_probability * 100).toFixed(1)}%, reachability ${(belief.reachability_probability * 100).toFixed(1)}%`
+      ).join(" · ")
+    : "No host beliefs available.";
+}
+
 function render(session) {
   currentSession = session;
   if (!session) {
@@ -162,6 +189,7 @@ function render(session) {
   if (session.scope.includes(previous)) subnet.value = previous;
 
   renderMetrics(session);
+  renderIntelligence(session);
   fillTable("#hosts-table", session.hosts, [
     "ip",
     "osEstimate",
@@ -232,6 +260,45 @@ $("#run-all").addEventListener("click", () => {
 
 $("#explore").addEventListener("click", () => {
   perform("/api/explore", { subnet: $("#subnet").value }, "Subnet exploration completed.");
+});
+
+$("#run-benchmark").addEventListener("click", async () => {
+  if (busy) return;
+  const parse = (value) => value.split(",").map((item) => item.trim()).filter(Boolean).map(Number);
+  const seeds = parse($("#benchmark-seeds").value);
+  const budgets = parse($("#benchmark-budgets").value);
+  if (!seeds.length || !budgets.length || seeds.some((item) => !Number.isInteger(item) || item < 0) || budgets.some((item) => !Number.isInteger(item) || item < 1)) {
+    setStatus("Benchmark seeds and budgets must be valid comma-separated whole numbers.", true);
+    return;
+  }
+  busy = true;
+  setStatus("Running paired benchmark experiments…");
+  try {
+    const payload = await request("/api/benchmark", {
+      seeds,
+      budgets,
+      hosts: Number($("#hosts").value),
+      subnets: Number($("#subnets").value),
+    });
+    $("#benchmark-results").hidden = false;
+    fillTable("#benchmark-table", payload.results.map((result) => ({
+      strategy: result.strategy,
+      seed: result.seed,
+      budget: result.budget,
+      hostPrecision: `${(result.metrics.host_precision * 100).toFixed(1)}%`,
+      hostRecall: `${(result.metrics.host_recall * 100).toFixed(1)}%`,
+      serviceAccuracy: `${(result.metrics.service_identification_accuracy * 100).toFixed(1)}%`,
+      portAccuracy: `${(result.metrics.port_state_accuracy * 100).toFixed(1)}%`,
+      edgeF1: `${(result.metrics.topology_edge_f1 * 100).toFixed(1)}%`,
+      informationGain: Number(result.metrics.information_gained_bits).toFixed(2),
+      actions: result.metrics.actions_consumed,
+    })), ["strategy", "seed", "budget", "hostPrecision", "hostRecall", "serviceAccuracy", "portAccuracy", "edgeF1", "informationGain", "actions"]);
+    setStatus(`${payload.results.length} actual strategy runs completed and persisted.`);
+  } catch (error) {
+    setStatus(error.message, true);
+  } finally {
+    busy = false;
+  }
 });
 
 for (const tab of document.querySelectorAll(".tab")) {

@@ -5,8 +5,9 @@ generator, a noisy observation model, and a budgeted discovery engine. The
 dashboard uses plain HTML, CSS, and JavaScript with a small Python standard-library
 server. It is a simulator and does not probe real networks.
 
-For the original project vision and planned architecture, see
-[Project vision](docs/project-vision.md).
+BlindSpot is a synthetic network reconnaissance simulator. It uses a local HTML
+dashboard and a standard-library Python HTTP server. It does not contact real
+networks.
 
 ## Setup
 
@@ -16,7 +17,7 @@ pip install -r requirements.txt
 
 ## Launch the dashboard
 
-From the project root (`Projects/`), run:
+From the project root, run:
 
 ```powershell
 python app/dashboard.py
@@ -35,3 +36,12 @@ it has no real-network scanning functionality.
 ```powershell
 python -m pytest
 ```
+
+## Adaptive strategies
+
+The dashboard includes greedy and cost-aware information gain, plus a contextual
+epsilon-greedy bandit. Adaptive runs expose belief uncertainty, subnet coverage,
+decision gains, and SQLite-persisted experiment evidence.
+
+Seeded benchmark runs compare Fixed order, Random, greedy, cost-aware, and
+contextual-bandit strategies on matched synthetic topologies.

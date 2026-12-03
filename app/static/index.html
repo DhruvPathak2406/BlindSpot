@@ -48,6 +48,9 @@
           <select id="strategy" name="strategy">
             <option>Fixed order</option>
             <option>Random</option>
+            <option>Greedy information gain</option>
+            <option>Cost-aware information gain</option>
+            <option>Contextual bandit</option>
           </select>
         </label>
         <button class="button button-primary generate-button" type="submit">Generate network</button>
@@ -74,6 +77,7 @@
         <article class="metric-card"><span class="metric-label">Actions used</span><strong id="actions-metric">0</strong></article>
         <article class="metric-card"><span class="metric-label">Hosts discovered</span><strong id="hosts-metric">0</strong></article>
         <article class="metric-card"><span class="metric-label">Services identified</span><strong id="services-metric">0</strong></article>
+        <article class="metric-card" id="uncertainty-card" hidden><span class="metric-label">Agent uncertainty</span><strong id="uncertainty-metric">—</strong></article>
       </section>
 
       <section class="panel actions-panel" aria-label="Reconnaissance controls">
@@ -86,6 +90,21 @@
           <select id="subnet"></select>
         </label>
         <button id="explore" class="button button-secondary" type="button">Explore subnet</button>
+      </section>
+
+      <section id="intelligence-panel" class="intelligence-grid" hidden>
+        <article class="panel intelligence-card">
+          <p class="eyebrow">AGENT DECISION</p>
+          <h3>Latest selection</h3>
+          <div id="latest-decision" class="decision-summary">No adaptive decision yet.</div>
+          <h3 class="subheading">Subnet scan coverage</h3>
+          <div class="table-scroll"><table><thead><tr><th>Subnet</th><th>Coverage</th><th>Addresses checked</th></tr></thead><tbody id="coverage-table"></tbody></table></div>
+        </article>
+        <article class="panel intelligence-card">
+          <p class="eyebrow">BELIEF DETAILS</p>
+          <h3>Host activity estimates</h3>
+          <div id="host-belief" class="belief-summary">Adaptive beliefs appear after a decision.</div>
+        </article>
       </section>
 
       <section class="panel results-panel">
@@ -110,6 +129,19 @@
         </div>
         <div id="history-view" class="tab-view" role="tabpanel" aria-labelledby="history-tab" hidden>
           <div class="table-scroll"><table><thead><tr><th>#</th><th>Time</th><th>Action</th><th>Target</th><th>Port</th><th>Observations</th><th>New hosts</th><th>New services</th><th>Budget left</th></tr></thead><tbody id="history-table"></tbody></table></div>
+        </div>
+      </section>
+      <section class="panel benchmark-panel">
+        <div class="section-heading">
+          <div><p class="eyebrow">03 / EVALUATION</p><h2>Strategy benchmark</h2></div>
+        </div>
+        <div class="benchmark-controls">
+          <label>Seeds (comma-separated)<input id="benchmark-seeds" value="42,43,44"></label>
+          <label>Budgets (comma-separated)<input id="benchmark-budgets" value="50,100"></label>
+          <button id="run-benchmark" class="button button-secondary" type="button">Run strategy benchmarks</button>
+        </div>
+        <div id="benchmark-results" hidden>
+          <div class="table-scroll"><table><thead><tr><th>Strategy</th><th>Seed</th><th>Budget</th><th>Host precision</th><th>Host recall</th><th>Service accuracy</th><th>Port accuracy</th><th>Edge F1</th><th>Information gain</th><th>Actions</th></tr></thead><tbody id="benchmark-table"></tbody></table></div>
         </div>
       </section>
     </section>

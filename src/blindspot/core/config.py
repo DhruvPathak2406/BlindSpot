@@ -34,6 +34,8 @@ class GeneratorConfig:
     closed_ports_per_host: int = 2
 
     def __post_init__(self) -> None:
+        if isinstance(self.seed, bool) or not isinstance(self.seed, int) or self.seed < 0:
+            raise ValueError("seed must be a non-negative integer")
         if not MIN_HOSTS <= self.num_hosts <= MAX_HOSTS:
             raise ValueError(f"num_hosts must be in [{MIN_HOSTS}, {MAX_HOSTS}]")
         if not 2 <= self.num_subnets <= MAX_SUBNETS:
