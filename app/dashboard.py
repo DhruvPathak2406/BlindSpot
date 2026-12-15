@@ -4,8 +4,12 @@ from __future__ import annotations
 import argparse
 import ipaddress
 import json
+import os
+import re
+import secrets
 import sys
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, TypedDict
@@ -39,6 +43,11 @@ from blindspot.simulator.service import SERVICE_CATALOG
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 MAX_REQUEST_BYTES = 16_384
+MAX_ACTION_BUDGET = 500
+MAX_BENCHMARK_COMBINATIONS = 6
+SESSION_COOKIE = "blindspot_session"
+SESSION_IDLE_SECONDS = 3600
+MAX_ACTIVE_SESSIONS = 500
 STRATEGIES = (
     "Fixed order",
     "Random",
@@ -57,8 +66,12 @@ class DashboardSession(TypedDict):
     experiment_id: str | None
 
 
-_session: DashboardSession | None = None
+_sessions: dict[str, tuple[float, DashboardSession | None]] = {}
 _session_lock = threading.Lock()
+
+
+class SessionCapacityError(Exception):
+    """Raised when the dashboard has reached its active-session limit."""
 
 
 def build_session(
@@ -257,6 +270,7 @@ def _integer(payload: dict[str, object], key: str, default: int) -> int:
 
 class DashboardHandler(BaseHTTPRequestHandler):
     server_version = "BlindSpotDashboard/1.0"
+    _pending_session_cookie: str | None = None
 
     def do_GET(self) -> None:
         path = urlparse(self.path).path
@@ -269,8 +283,14 @@ class DashboardHandler(BaseHTTPRequestHandler):
         elif path == "/api/health":
             self._send_json(200, {"status": "ok", "mode": "simulation", "database": str(DATABASE_PATH)})
         elif path == "/api/state":
+            try:
+                session_id, _ = self._session_key(create=True)
+            except SessionCapacityError as exc:
+                self._send_json(503, {"error": str(exc)})
+                return
             with _session_lock:
-                self._send_json(200, {"session": session_state(_session)})
+                session = _sessions[session_id][1]
+                self._send_json(200, {"session": session_state(session)})
         else:
             self._send_json(404, {"error": "not found"})
 
@@ -283,19 +303,63 @@ class DashboardHandler(BaseHTTPRequestHandler):
         try:
             payload = self._read_json()
             if path == "/api/generate":
-                self._generate(payload)
+                session_id, _ = self._session_key(create=True)
+                self._generate(payload, session_id)
             elif path == "/api/run":
-                self._run(payload)
+                session_id, _ = self._session_key(create=False)
+                if session_id is None:
+                    raise ValueError("generate a network before running reconnaissance")
+                self._run(payload, session_id)
             elif path == "/api/explore":
-                self._explore(payload)
+                session_id, _ = self._session_key(create=False)
+                if session_id is None:
+                    raise ValueError("generate a network before exploring a subnet")
+                self._explore(payload, session_id)
             elif path == "/api/benchmark":
                 self._benchmark(payload)
             else:
                 self._send_json(404, {"error": "not found"})
+        except SessionCapacityError as exc:
+            self._send_json(503, {"error": str(exc)})
         except (ValueError, InvalidActionError, BudgetExceededError) as exc:
             self._send_json(400, {"error": str(exc)})
 
-    def _generate(self, payload: dict[str, object]) -> None:
+    def _session_key(self, *, create: bool) -> tuple[str | None, bool]:
+        session_id = None
+        for item in self.headers.get("Cookie", "").split(";"):
+            name, separator, value = item.strip().partition("=")
+            if (
+                separator
+                and name == SESSION_COOKIE
+                and re.fullmatch(r"[A-Za-z0-9_-]{20,128}", value)
+            ):
+                session_id = value
+                break
+
+        now = time.monotonic()
+        with _session_lock:
+            expired = [
+                key for key, (last_seen, _) in _sessions.items()
+                if now - last_seen > SESSION_IDLE_SECONDS
+            ]
+            for key in expired:
+                del _sessions[key]
+
+            if session_id is not None and session_id in _sessions:
+                _, session = _sessions[session_id]
+                _sessions[session_id] = (now, session)
+                return session_id, False
+            if not create:
+                return None, False
+            if len(_sessions) >= MAX_ACTIVE_SESSIONS:
+                raise SessionCapacityError("dashboard is busy; try again later")
+
+            session_id = secrets.token_urlsafe(32)
+            _sessions[session_id] = (now, None)
+            self._pending_session_cookie = session_id
+            return session_id, True
+
+    def _generate(self, payload: dict[str, object], session_id: str) -> None:
         seed = _integer(payload, "seed", 42)
         num_hosts = _integer(payload, "hosts", 25)
         num_subnets = _integer(payload, "subnets", 4)
@@ -303,45 +367,68 @@ class DashboardHandler(BaseHTTPRequestHandler):
         strategy = payload.get("strategy", "Fixed order")
         if not isinstance(strategy, str):
             raise ValueError("strategy must be a string")
-        if budget < 1:
-            raise ValueError("budget must be at least 1")
+        if not 1 <= budget <= MAX_ACTION_BUDGET:
+            raise ValueError(f"budget must be between 1 and {MAX_ACTION_BUDGET}")
         config = GeneratorConfig(seed=seed, num_hosts=num_hosts, num_subnets=num_subnets)
-        global _session
         with _session_lock:
             store = SQLiteExperimentStore(DATABASE_PATH) if strategy in STRATEGIES[2:] else None
-            _session = build_session(config, budget, strategy, store=store)
-            response = {"session": session_state(_session)}
+            session = build_session(config, budget, strategy, store=store)
+            _sessions[session_id] = (time.monotonic(), session)
+            response = {"session": session_state(session)}
         self._send_json(200, response)
 
-    def _run(self, payload: dict[str, object]) -> None:
+    def _run(self, payload: dict[str, object], session_id: str) -> None:
         steps = payload.get("steps")
         if steps is not None and (isinstance(steps, bool) or not isinstance(steps, int) or steps < 0):
             raise ValueError("steps must be a non-negative integer or null")
+        if steps is not None and steps > MAX_ACTION_BUDGET:
+            raise ValueError(f"steps must not exceed {MAX_ACTION_BUDGET}")
         with _session_lock:
-            if _session is None:
+            entry = _sessions.get(session_id)
+            if entry is None or entry[1] is None:
                 raise ValueError("generate a network before running reconnaissance")
-            step(_session, steps)
-            response = {"session": session_state(_session)}
+            session = entry[1]
+            step(session, steps)
+            _sessions[session_id] = (time.monotonic(), session)
+            response = {"session": session_state(session)}
         self._send_json(200, response)
 
-    def _explore(self, payload: dict[str, object]) -> None:
+    def _explore(self, payload: dict[str, object], session_id: str) -> None:
         subnet = payload.get("subnet")
         if not isinstance(subnet, str):
             raise ValueError("subnet must be a string")
         with _session_lock:
-            if _session is None:
+            entry = _sessions.get(session_id)
+            if entry is None or entry[1] is None:
                 raise ValueError("generate a network before exploring a subnet")
-            explore(_session, subnet)
-            response = {"session": session_state(_session)}
+            session = entry[1]
+            explore(session, subnet)
+            _sessions[session_id] = (time.monotonic(), session)
+            response = {"session": session_state(session)}
         self._send_json(200, response)
 
     def _benchmark(self, payload: dict[str, object]) -> None:
         seeds_value = payload.get("seeds", [42, 43, 44])
         budgets_value = payload.get("budgets", [50, 100])
-        if not isinstance(seeds_value, list) or any(isinstance(seed, bool) or not isinstance(seed, int) for seed in seeds_value):
-            raise ValueError("seeds must be a list of integers")
-        if not isinstance(budgets_value, list) or any(isinstance(budget, bool) or not isinstance(budget, int) for budget in budgets_value):
-            raise ValueError("budgets must be a list of integers")
+        if (
+            not isinstance(seeds_value, list)
+            or not seeds_value
+            or any(isinstance(seed, bool) or not isinstance(seed, int) or seed < 0 for seed in seeds_value)
+        ):
+            raise ValueError("seeds must be a non-empty list of non-negative integers")
+        if (
+            not isinstance(budgets_value, list)
+            or not budgets_value
+            or any(
+                isinstance(budget, bool)
+                or not isinstance(budget, int)
+                or not 1 <= budget <= MAX_ACTION_BUDGET
+                for budget in budgets_value
+            )
+        ):
+            raise ValueError(f"budgets must be a non-empty list of integers from 1 to {MAX_ACTION_BUDGET}")
+        if len(seeds_value) * len(budgets_value) > MAX_BENCHMARK_COMBINATIONS:
+            raise ValueError(f"at most {MAX_BENCHMARK_COMBINATIONS} seed/budget combinations are allowed")
         num_hosts = _integer(payload, "hosts", 25)
         num_subnets = _integer(payload, "subnets", 4)
         config = GeneratorConfig(
@@ -393,6 +480,14 @@ class DashboardHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(content)))
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Cache-Control", "no-store")
+        if self._pending_session_cookie is not None:
+            secure = "; Secure" if self.headers.get("X-Forwarded-Proto") == "https" else ""
+            self.send_header(
+                "Set-Cookie",
+                f"{SESSION_COOKIE}={self._pending_session_cookie}; Path=/; "
+                f"Max-Age={SESSION_IDLE_SECONDS}; HttpOnly; SameSite=Strict{secure}",
+            )
+            self._pending_session_cookie = None
         self.end_headers()
         self.wfile.write(content)
 
@@ -402,12 +497,13 @@ class DashboardHandler(BaseHTTPRequestHandler):
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Run the local BlindSpot simulator dashboard.")
+    parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8000)
     args = parser.parse_args()
     if not 1 <= args.port <= 65535:
         parser.error("--port must be between 1 and 65535")
-    server = ThreadingHTTPServer(("127.0.0.1", args.port), DashboardHandler)
-    print(f"BlindSpot simulator dashboard: http://127.0.0.1:{args.port}")
+    server = ThreadingHTTPServer((args.host, args.port), DashboardHandler)
+    print(f"BlindSpot simulator dashboard: http://{args.host}:{args.port}")
     print("Simulation only; this server does not scan real networks.")
     try:
         server.serve_forever()

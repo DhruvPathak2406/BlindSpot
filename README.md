@@ -45,3 +45,18 @@ decision gains, and SQLite-persisted experiment evidence.
 
 Seeded benchmark runs compare Fixed order, Random, greedy, cost-aware, and
 contextual-bandit strategies on matched synthetic topologies.
+
+## Public demo deployment
+
+The repository includes a Render Blueprint in `render.yaml`. GitHub Pages can
+serve static files, but it cannot run this Python dashboard server; Render runs
+the app while deploying its source from GitHub.
+
+1. Sign in to Render and choose **New > Blueprint**.
+2. Connect `DhruvPathak2406/BlindSpot` and deploy the detected `render.yaml`.
+3. Open the public `onrender.com` URL shown for the service.
+
+Each browser gets an isolated session that expires after one hour of inactivity.
+Sessions and SQLite experiment history are held on the service's temporary disk,
+so a service restart or redeploy resets them. The dashboard only simulates
+synthetic networks and does not probe real systems.

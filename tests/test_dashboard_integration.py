@@ -1,10 +1,13 @@
 import json
 import sys
 import threading
+from http.cookiejar import CookieJar
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 from urllib.error import HTTPError
-from urllib.request import Request, urlopen
+from urllib.request import HTTPCookieProcessor, Request, build_opener, urlopen
+
+import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
@@ -13,14 +16,14 @@ from app import dashboard  # noqa: E402
 from blindspot.core.config import GeneratorConfig  # noqa: E402
 
 
-def post_json(base_url, path, body):
+def post_json(opener, base_url, path, body):
     request = Request(
         f"{base_url}{path}",
         data=json.dumps(body).encode("utf-8"),
         headers={"Content-Type": "application/json"},
         method="POST",
     )
-    with urlopen(request) as response:
+    with opener.open(request) as response:
         return json.load(response)
 
 
@@ -62,7 +65,8 @@ def test_http_dashboard_end_to_end():
             assert response.status == 200
             assert b"/api/generate" in response.read()
 
-        initial = json.load(urlopen(f"{base_url}/api/state"))
+        client = build_opener(HTTPCookieProcessor(CookieJar()))
+        initial = json.load(client.open(f"{base_url}/api/state"))
         assert initial == {"session": None}
 
         cross_origin_request = Request(
@@ -81,7 +85,23 @@ def test_http_dashboard_end_to_end():
         else:
             raise AssertionError("cross-origin API request should be rejected")
 
+        with pytest.raises(HTTPError) as error:
+            post_json(
+                client,
+                base_url,
+                "/api/generate",
+                {
+                    "seed": 7,
+                    "hosts": 25,
+                    "subnets": 4,
+                    "budget": dashboard.MAX_ACTION_BUDGET + 1,
+                    "strategy": "Fixed order",
+                },
+            )
+        assert error.value.code == 400
+
         generated = post_json(
+            client,
             base_url,
             "/api/generate",
             {
@@ -95,17 +115,34 @@ def test_http_dashboard_end_to_end():
         assert generated["budgetUsed"] == 0
         assert len(generated["scope"]) == 4
 
-        stepped = post_json(base_url, "/api/run", {"steps": 2})["session"]
+        second_client = build_opener(HTTPCookieProcessor(CookieJar()))
+        second_generated = post_json(
+            second_client,
+            base_url,
+            "/api/generate",
+            {
+                "seed": 8,
+                "hosts": 25,
+                "subnets": 4,
+                "budget": 5,
+                "strategy": "Random",
+            },
+        )["session"]
+        assert second_generated["strategy"] == "Random"
+        assert json.load(client.open(f"{base_url}/api/state"))["session"]["strategy"] == "Fixed order"
+        assert json.load(second_client.open(f"{base_url}/api/state"))["session"]["strategy"] == "Random"
+
+        stepped = post_json(client, base_url, "/api/run", {"steps": 2})["session"]
         assert stepped["budgetUsed"] == 2
         assert len(stepped["history"]) == 2
 
         explored = post_json(
-            base_url, "/api/explore", {"subnet": stepped["scope"][0]}
+            client, base_url, "/api/explore", {"subnet": stepped["scope"][0]}
         )["session"]
         assert explored["budgetUsed"] == 3
         assert explored["history"][-1]["action"] == "subnet_explore"
 
-        completed = post_json(base_url, "/api/run", {"steps": None})["session"]
+        completed = post_json(client, base_url, "/api/run", {"steps": None})["session"]
         assert completed["budgetUsed"] == 5
         assert completed["budgetRemaining"] == 0
     finally:
