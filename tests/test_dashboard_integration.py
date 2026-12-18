@@ -59,6 +59,10 @@ def test_http_dashboard_end_to_end():
             page = response.read().decode("utf-8")
             assert response.status == 200
             assert "SIMULATION ONLY" in page
+            assert "Measured strategy results" in page
+            assert "438.7 &plusmn; 43.9" in page
+            assert "97.2% &plusmn; 0.8 pp (n=29)" in page
+            assert "one subnet-explore action sweeps its subnet" in page
             assert "streamlit" not in page.lower()
 
         with urlopen(f"{base_url}/dashboard.js") as response:
