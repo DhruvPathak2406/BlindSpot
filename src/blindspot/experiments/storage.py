@@ -153,7 +153,7 @@ class SQLiteExperimentStore:
         strategy: str,
         seed: int,
         budget: int,
-        metrics: dict[str, float | int],
+        metrics: dict[str, float | int | None],
         config: dict[str, Any],
     ) -> None:
         with self._connect() as connection:

@@ -46,6 +46,10 @@ decision gains, and SQLite-persisted experiment evidence.
 Seeded benchmark runs compare Fixed order, Random, greedy, cost-aware, and
 contextual-bandit strategies on matched synthetic topologies.
 
+The dashboard also shows measured results from 30 seeded synthetic networks;
+benchmark methodology and the simulator-action budget caveat are documented in
+`docs/month2_experiments.md`.
+
 ## Public demo deployment
 
 The repository includes a Render Blueprint in `render.yaml`. GitHub Pages can
