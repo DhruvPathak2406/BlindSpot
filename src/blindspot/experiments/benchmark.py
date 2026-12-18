@@ -1,6 +1,10 @@
 """Paired seeded strategy benchmarks."""
 from __future__ import annotations
 
+import argparse
+import json
+import math
+import statistics
 import uuid
 from dataclasses import dataclass, replace
 from typing import Iterable, Protocol
@@ -8,6 +12,7 @@ from typing import Iterable, Protocol
 from blindspot.core.config import GeneratorConfig, ObservationConfig
 from blindspot.core.models import PortState
 from blindspot.discovery.discovery_engine import (
+    ActionRecord,
     DiscoveryEngine,
     FixedOrderStrategy,
     RandomDiscoveryStrategy,
@@ -43,7 +48,7 @@ class BenchmarkResult:
     strategy: str
     seed: int
     budget: int
-    metrics: dict[str, float | int]
+    metrics: dict[str, float | int | None]
     config: dict[str, object]
 
 
@@ -174,7 +179,11 @@ def _run_one(
     return BenchmarkResult(strategy_name, seed, budget, metrics, config)
 
 
-def _metrics(topology: Topology, engine: DiscoveryEngine, information_gained: float) -> dict[str, float | int]:
+def _metrics(
+    topology: Topology,
+    engine: DiscoveryEngine,
+    information_gained: float,
+) -> dict[str, float | int | None]:
     truth_hosts = set(topology.hosts)
     discovered_hosts = set(engine.state.discovered_hosts)
     true_positive_hosts = truth_hosts & discovered_hosts
@@ -226,7 +235,24 @@ def _metrics(topology: Topology, engine: DiscoveryEngine, information_gained: fl
         "services_per_action": len(engine.state.services) / used if used else 0.0,
         "information_gained_bits": information_gained,
         "budget_utilisation": used / engine.budget_total if engine.budget_total else 0.0,
+        "actions_to_20pct_hosts": _actions_to_discover_n_hosts(
+            engine.history, max(1, math.ceil(len(truth_hosts) * 0.2))
+        ),
     }
+
+
+def _actions_to_discover_n_hosts(
+    history: Iterable[ActionRecord],
+    target_hosts: int,
+) -> int | None:
+    if isinstance(target_hosts, bool) or not isinstance(target_hosts, int) or target_hosts < 1:
+        raise ValueError("target_hosts must be a positive integer")
+    discovered: set[str] = set()
+    for record in history:
+        discovered.update(record.newly_discovered_hosts)
+        if len(discovered) >= target_hosts:
+            return record.sequence
+    return None
 
 
 def _visible_ground_truth_port(topology: Topology, ip: str, port: int) -> PortState:
@@ -240,3 +266,130 @@ def _visible_ground_truth_port(topology: Topology, ip: str, port: int) -> PortSt
     if rule.allowed_ports is not None and port not in rule.allowed_ports:
         return PortState.FILTERED
     return host.state_of(port)
+
+
+def _cli_report(
+    results: tuple[BenchmarkResult, ...],
+    *,
+    seeds: tuple[int, ...],
+    budget: int,
+    generator_config: GeneratorConfig,
+    observation_config: ObservationConfig,
+) -> dict[str, object]:
+    by_strategy_seed = {(result.strategy, result.seed): result for result in results}
+    summary: dict[str, object] = {}
+    for strategy in STRATEGIES:
+        strategy_results = [result for result in results if result.strategy == strategy]
+        metric_names = strategy_results[0].metrics if strategy_results else {}
+        metric_summary: dict[str, object] = {}
+        for name in metric_names:
+            values = [
+                float(result.metrics[name])
+                for result in strategy_results
+                if isinstance(result.metrics[name], (int, float))
+                and not isinstance(result.metrics[name], bool)
+            ]
+            metric_summary[name] = {
+                "mean": statistics.fmean(values) if values else None,
+                "sample_sd": statistics.stdev(values) if len(values) > 1 else None,
+                "n": len(values),
+            }
+        summary[strategy] = metric_summary
+
+    budget_savings: dict[str, object] = {}
+    adaptive_strategies = tuple(strategy for strategy in STRATEGIES if strategy not in ("Random", "Fixed order"))
+    for strategy in adaptive_strategies:
+        budget_savings[strategy] = {}
+        for baseline in ("Random", "Fixed order"):
+            paired: list[tuple[int, int]] = []
+            for seed in seeds:
+                policy_actions = by_strategy_seed[(strategy, seed)].metrics["actions_to_20pct_hosts"]
+                baseline_actions = by_strategy_seed[(baseline, seed)].metrics["actions_to_20pct_hosts"]
+                if policy_actions is not None and baseline_actions is not None:
+                    paired.append((int(policy_actions), int(baseline_actions)))
+            savings = [
+                (baseline_actions - policy_actions) / baseline_actions * 100
+                for policy_actions, baseline_actions in paired
+            ]
+            budget_savings[strategy][baseline] = {
+                "paired_environments": len(paired),
+                "target_hosts": max(1, math.ceil(generator_config.num_hosts * 0.2)),
+                "mean_policy_actions": statistics.fmean(policy for policy, _ in paired) if paired else None,
+                "mean_baseline_actions": statistics.fmean(base for _, base in paired) if paired else None,
+                "mean_savings_percent": statistics.fmean(savings) if savings else None,
+                "sample_sd_savings_percentage_points": statistics.stdev(savings) if len(savings) > 1 else None,
+            }
+
+    return {
+        "environment_count": len(seeds),
+        "runs_per_strategy": len(seeds),
+        "total_strategy_runs": len(results),
+        "seeds": list(seeds),
+        "budget_actions": budget,
+        "generator": {
+            key: value
+            for key, value in vars(generator_config).items()
+            if key != "seed"
+        },
+        "observation": {
+            **vars(observation_config),
+            "top_ports": list(observation_config.top_ports),
+        },
+        "summary": summary,
+        "budget_savings": budget_savings,
+        "per_environment": [
+            {
+                "seed": result.seed,
+                "strategy": result.strategy,
+                "metrics": result.metrics,
+            }
+            for result in results
+        ],
+    }
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Run seeded BlindSpot simulator benchmarks.")
+    parser.add_argument("--seed-start", type=int, default=42)
+    parser.add_argument("--trials", type=int, default=30, help="number of distinct simulated environments")
+    parser.add_argument("--budget", type=int, default=100, help="ReconAction budget per strategy run")
+    parser.add_argument("--hosts", type=int, default=25)
+    parser.add_argument("--subnets", type=int, default=4)
+    parser.add_argument("--subnet-prefix", type=int, default=26)
+    args = parser.parse_args()
+    if args.seed_start < 0:
+        parser.error("--seed-start must be non-negative")
+    if args.trials < 1:
+        parser.error("--trials must be positive")
+    if args.budget < 1:
+        parser.error("--budget must be positive")
+
+    seeds = tuple(range(args.seed_start, args.seed_start + args.trials))
+    generator_config = GeneratorConfig(
+        seed=args.seed_start,
+        num_hosts=args.hosts,
+        num_subnets=args.subnets,
+        subnet_prefix=args.subnet_prefix,
+    )
+    observation_config = ObservationConfig()
+    results = run_benchmark(
+        seeds=seeds,
+        budgets=(args.budget,),
+        generator_configs=(generator_config,),
+        observation_config=observation_config,
+    )
+    print(json.dumps(
+        _cli_report(
+            results,
+            seeds=seeds,
+            budget=args.budget,
+            generator_config=generator_config,
+            observation_config=observation_config,
+        ),
+        indent=2,
+        sort_keys=True,
+    ))
+
+
+if __name__ == "__main__":
+    main()
